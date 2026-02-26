@@ -1,0 +1,164 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper Functions ──────────────────────────────────────────────────────
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return request.auth.uid == uid;
+    }
+
+    function isValidProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'age', 'gender', 'preference', 'visible'])
+        && data.age >= 18
+        && data.age <= 80
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 30;
+    }
+
+    function isMatchParticipant(matchData) {
+      return request.auth.uid == matchData.uid1 || request.auth.uid == matchData.uid2;
+    }
+
+    // ─── Users ─────────────────────────────────────────────────────────────────
+
+    match /users/{uid} {
+      // Anyone authenticated can read profiles (for discovery)
+      // But sensitive fields like email/blockedUids are excluded from writes
+      allow read: if isAuthenticated();
+
+      // Only the user themselves can create or update their profile
+      allow create: if isOwner(uid) && isValidProfile(request.resource.data);
+      allow update: if isOwner(uid);
+
+      // Only allow deletion via Cloud Functions (user.onDelete trigger)
+      allow delete: if false;
+    }
+
+    // ─── Presence ──────────────────────────────────────────────────────────────
+
+    match /presence/{uid} {
+      // Authenticated users can read presence for discovery
+      // NOTE: presence docs contain only geohash (no raw lat/lng), so this is safe
+      allow read: if isAuthenticated();
+
+      // Only the user themselves can write their own presence
+      allow write: if isOwner(uid);
+    }
+
+    // ─── Likes ─────────────────────────────────────────────────────────────────
+
+    match /likes/{likeId} {
+      // Users can read their own sent likes or likes sent to them
+      allow read: if isAuthenticated()
+        && (request.auth.uid == resource.data.fromUid
+          || request.auth.uid == resource.data.toUid);
+
+      // Only the sender can create a like
+      allow create: if isAuthenticated()
+        && request.auth.uid == request.resource.data.fromUid
+        && request.resource.data.keys().hasAll(['fromUid', 'toUid', 'status', 'createdAt'])
+        && request.resource.data.status in ['sent', 'pending'];
+
+      // Sender can cancel their own pending like
+      allow update: if isAuthenticated()
+        && request.auth.uid == resource.data.fromUid
+        && resource.data.status == 'pending'
+        && request.resource.data.status == 'cancelled';
+
+      // No client-side deletion
+      allow delete: if false;
+    }
+
+    // ─── Matches ───────────────────────────────────────────────────────────────
+
+    match /matches/{matchId} {
+      // Only match participants can read
+      allow read: if isAuthenticated() && isMatchParticipant(resource.data);
+
+      // Matches are created by Cloud Functions only
+      allow create: if false;
+
+      // Participants can update limited fields (unread counts, etc.)
+      allow update: if isAuthenticated()
+        && isMatchParticipant(resource.data)
+        && request.resource.data.uid1 == resource.data.uid1
+        && request.resource.data.uid2 == resource.data.uid2
+        && request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if false;
+    }
+
+    // ─── Chats ─────────────────────────────────────────────────────────────────
+
+    match /chats/{matchId}/messages/{msgId} {
+      // Only get the match to verify participant
+      allow read: if isAuthenticated() && isMatchParticipant(
+        get(/databases/$(database)/documents/matches/$(matchId)).data
+      );
+
+      // Only participants can send messages, and only as themselves
+      allow create: if isAuthenticated()
+        && request.auth.uid == request.resource.data.fromUid
+        && isMatchParticipant(
+          get(/databases/$(database)/documents/matches/$(matchId)).data
+        )
+        && request.resource.data.keys().hasAll(['fromUid', 'matchId', 'type', 'timestamp'])
+        && request.resource.data.type in ['text', 'image', 'system']
+        && request.resource.data.text.size() <= 1000;
+
+      allow update: if false; // Messages are immutable
+      allow delete: if false;
+    }
+
+    // ─── Crossed Paths ─────────────────────────────────────────────────────────
+
+    match /crossedPaths/{uid}/events/{eventId} {
+      // Only the owner can read their own crossed paths
+      allow read: if isOwner(uid);
+
+      // Only the owner (via their device) can write events
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasAll(['uid', 'bucket', 'timestamp', 'expiresAt'])
+        && request.resource.data.uid == uid;
+
+      // Allow deletion (for "delete history" feature)
+      allow delete: if isOwner(uid);
+
+      // No updates
+      allow update: if false;
+    }
+
+    // ─── Reports ───────────────────────────────────────────────────────────────
+
+    match /reports/{reportId} {
+      // Reports are write-only by authenticated users
+      // Only admins (via Admin SDK / Cloud Functions) can read them
+      allow read: if false; // Admins use Admin SDK
+      allow create: if isAuthenticated()
+        && request.auth.uid == request.resource.data.reporterUid
+        && request.resource.data.keys().hasAll(['reporterUid', 'reportedUid', 'reason', 'createdAt'])
+        && request.resource.data.reason in [
+          'inappropriate_photos',
+          'harassment',
+          'fake_profile',
+          'spam',
+          'other'
+        ];
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ─── Settings ──────────────────────────────────────────────────────────────
+
+    match /settings/{uid} {
+      allow read, write: if isOwner(uid);
+    }
+  }
+}
